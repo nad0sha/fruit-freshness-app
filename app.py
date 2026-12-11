@@ -1,6 +1,8 @@
 from datetime import datetime, timezone
 
 import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -127,7 +129,8 @@ st.caption("Visual estimates only. This is not a food safety test.")
 if "log" not in st.session_state:
     st.session_state.log = pd.DataFrame(columns=LOG_COLUMNS)
 
-tab_check, tab_life, tab_about = st.tabs(["🔍 Freshness", "🥑 Avocado Shelf-Life", "📊 About"])
+tab_check, tab_life, tab_models, tab_about = st.tabs(
+    ["🔍 Freshness", "🥑 Avocado Shelf-Life", "🧪 5 ML Models", "📊 About"])
 
 with tab_check:
     st.write("Recognition covers a list of 50+ fruits. Condition covers: " + ", ".join(SIX) + ".")
@@ -209,6 +212,57 @@ with tab_life:
         st.download_button("Download my log (CSV)", log.to_csv(index=False),
                            "tracking_log.csv", "text/csv")
         st.caption("The log lasts for this visit only. Download it to keep it.")
+
+with tab_models:
+    st.subheader("Five supervised models: Fresh / Semi-Fresh / Rotten")
+    st.caption("AgriFreshNET, 5 fruits (banana, orange, papaya, pineapple, tomato), "
+               "530 unseen test images. Image features from a pretrained EfficientNet-B0; "
+               "each model's settings were chosen on a separate validation set, "
+               "and the test set was opened once.")
+    # Real results from our Colab run (test set, 530 images).
+    # counts: safe judged safe, safe judged at risk, at-risk judged safe, at-risk judged at risk
+    M = {
+        "SVM":                 dict(acc=0.891, f1=0.887, c=(194, 4, 36, 296)),
+        "Logistic Regression": dict(acc=0.879, f1=0.877, c=(190, 8, 37, 295)),
+        "Random Forest":       dict(acc=0.851, f1=0.846, c=(193, 5, 57, 275)),
+        "KNN":                 dict(acc=0.811, f1=0.805, c=(189, 9, 50, 282)),
+        "Decision Tree":       dict(acc=0.719, f1=0.714, c=(159, 39, 66, 266)),
+    }
+    table = pd.DataFrame([
+        {"Model": k, "Accuracy": f"{v['acc']*100:.1f}%", "Macro-F1": v["f1"],
+         "Safe judged safe": v["c"][0], "False alarms": v["c"][1],
+         "At-risk missed": v["c"][2], "At-risk caught": v["c"][3]}
+        for k, v in M.items()])
+    best = max(M, key=lambda k: M[k]["acc"])
+    st.success(f"Highest accuracy: **{best}** at **{M[best]['acc']*100:.1f}%**")
+    st.dataframe(table, hide_index=True)
+    st.bar_chart(pd.DataFrame({"Accuracy (%)": [v["acc"]*100 for v in M.values()]},
+                              index=list(M.keys())))
+    st.markdown("#### Safe vs at risk (4 squares)")
+    st.caption("Safe = Fresh. At risk = Semi-Fresh or Rotten. Rows are the real condition, "
+               "columns are what the model predicted. The bottom-left square is the dangerous "
+               "mistake: a fruit that is at risk but was judged safe.")
+    pick = st.selectbox("Model", list(M.keys()), index=list(M.keys()).index(best))
+    tn, fp, fn, tp = M[pick]["c"]
+    cm = np.array([[tn, fp], [fn, tp]])
+    fig, ax = plt.subplots(figsize=(5.5, 4.6))
+    im = ax.imshow(cm, cmap="Blues")
+    fig.colorbar(im, ax=ax)
+    ax.set_xticks([0, 1]); ax.set_xticklabels(["Safe", "At risk"])
+    ax.set_yticks([0, 1]); ax.set_yticklabels(["Safe", "At risk"])
+    ax.set_xlabel("Predicted"); ax.set_ylabel("Actual")
+    ax.set_title(f"{pick}  (3-class accuracy {M[pick]["acc"]*100:.1f}%)")
+    for i in range(2):
+        for j in range(2):
+            ax.text(j, i, int(cm[i, j]), ha="center", va="center", fontsize=18,
+                    color="white" if cm[i, j] > cm.max() / 2 else "black")
+    fig.tight_layout()
+    st.pyplot(fig)
+    st.info(f"{pick}: {tn + tp} of 530 judged correctly as safe / at risk, "
+            f"{fp} false alarms, {fn} at-risk fruits judged safe "
+            f"({fn / (fn + tp) * 100:.1f}% of the at-risk images).")
+    st.warning("Same-dataset images, not phone photos. The fine-tuned EfficientNet-B0 "
+               "(macro-F1 0.921) is still higher than all five. Baseline: 0.502.")
 
 with tab_about:
     st.subheader("Models")
