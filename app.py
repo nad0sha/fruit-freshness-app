@@ -1,3 +1,4 @@
+import os
 from datetime import datetime, timezone
 
 import matplotlib
@@ -28,6 +29,9 @@ OTHERS = ["company logo", "icon or symbol", "cartoon drawing", "person", "animal
     "vegetable", "cooked meal", "electronic device", "car", "building",
     "piece of furniture", "text document", "screenshot"]
 SIX = ["Apple", "Banana", "Mango", "Orange", "Strawberry", "Tomato"]
+THREE = ["Banana", "Orange", "Papaya", "Pineapple", "Tomato"]   # fruits covered by the Fresh / Semi-Fresh / Rotten model
+THREE_LABELS = ["Fresh", "Semi-Fresh", "Rotten"]
+SURE = 0.70   # below this the three-class model answers "not sure"
 STORAGE = {"Cold (10°C)": 0, "20°C": 1, "Ambient room conditions": 2}
 LOG_COLUMNS = ["fruit_id", "time", "storage", "predicted_days"]
 MEAN = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
@@ -61,7 +65,12 @@ def load_models():
     name = "openai/clip-vit-base-patch32"
     clip = CLIPModel.from_pretrained(name).eval()
     processor = CLIPProcessor.from_pretrained(name)
-    return cond, life, clip, processor
+    tri = None
+    if os.path.exists("condition3_best.pt"):
+        tri = efficientnet_b0()
+        tri.classifier = nn.Sequential(nn.Dropout(0.3), nn.Linear(1280, 3))
+        tri = load_weights(tri, "condition3_best.pt")
+    return cond, life, clip, processor, tri
 
 
 def recognize(photo, clip, processor):
@@ -88,7 +97,7 @@ def to_input(photo):
     return small, (x - MEAN) / STD
 
 
-def condition_with_gradcam(photo, cond):
+def condition_with_gradcam(photo, cond, labels=("Fresh", "Rotten")):
     small, x = to_input(photo)
     x.requires_grad_(True)
     activations = cond.features(x)
@@ -101,7 +110,7 @@ def condition_with_gradcam(photo, cond):
     cam = Image.fromarray((cam * 255).astype(np.uint8)).resize((224, 224), Image.BILINEAR)
     heat = matplotlib.colormaps["jet"](np.array(cam) / 255)[..., :3] * 255
     overlay = (0.6 * np.array(small) + 0.4 * heat).astype(np.uint8)
-    return ["Fresh", "Rotten"][k], float(probs[k].detach()), overlay
+    return labels[k], float(probs[k].detach()), overlay, [float(v) for v in probs.detach()]
 
 
 def photo_picker(key):
@@ -133,10 +142,11 @@ tab_check, tab_life, tab_models, tab_about = st.tabs(
     ["🔍 Freshness", "🥑 Avocado Shelf-Life", "🧪 5 ML Models", "📊 About"])
 
 with tab_check:
-    st.write("Recognition covers a list of 50+ fruits. Condition covers: " + ", ".join(SIX) + ".")
+    st.write("Recognition covers a list of 50+ fruits. Condition covers: " + ", ".join(SIX) + ". "
+             "Banana, orange, papaya, pineapple and tomato also get a Semi-Fresh class when the three-class model file is present.")
     photo = photo_picker("check")
     if photo is not None and st.button("Analyze", type="primary"):
-        cond, life, clip, processor = load_models()
+        cond, life, clip, processor, tri = load_models()
         ranked, is_fruit = recognize(photo, clip, processor)
         if not is_fruit:
             st.warning("No fruit recognized. Use a clear photo of one fruit.")
@@ -145,16 +155,34 @@ with tab_check:
             st.info("Not sure. Possible fruits: " + ", ".join(guesses))
         else:
             name = nice(ranked[0][0])
-            if name not in SIX:
+            use_tri = tri is not None and name in THREE
+            if name not in SIX and not use_tri:
                 st.subheader(name)
                 st.info("Recognition only. Condition check is not supported for this fruit yet.")
             else:
-                state, confidence, overlay = condition_with_gradcam(photo, cond)
-                if state == "Fresh":
-                    st.success(f"{name}: Fresh")
+                if use_tri:
+                    state, confidence, overlay, probs = condition_with_gradcam(photo, tri, THREE_LABELS)
+                    order = sorted(range(3), key=lambda i: probs[i], reverse=True)
+                    if confidence < SURE:
+                        st.warning(f"{name}: not sure. Closest: {THREE_LABELS[order[0]]} "
+                                   f"({probs[order[0]]:.0%}) or {THREE_LABELS[order[1]]} "
+                                   f"({probs[order[1]]:.0%})")
+                    elif state == "Fresh":
+                        st.success(f"{name}: Fresh")
+                    elif state == "Semi-Fresh":
+                        st.warning(f"{name}: Semi-Fresh")
+                    else:
+                        st.error(f"{name}: Rotten")
+                    st.write("Probabilities: " + " | ".join(f"{THREE_LABELS[i]} {probs[i]:.0%}" for i in range(3)))
+                    st.caption("Three-class model (Fresh / Semi-Fresh / Rotten). Below 70% confidence "
+                               "the app says not sure. Not a freshness score.")
                 else:
-                    st.error(f"{name}: Rotten")
-                st.write(f"Condition model confidence: {confidence:.0%} (not a freshness score)")
+                    state, confidence, overlay, _ = condition_with_gradcam(photo, cond)
+                    if state == "Fresh":
+                        st.success(f"{name}: Fresh")
+                    else:
+                        st.error(f"{name}: Rotten")
+                    st.write(f"Condition model confidence: {confidence:.0%} (not a freshness score)")
                 st.image(overlay, width=320,
                          caption="Grad-CAM: warm colors influenced the decision most")
 
@@ -181,7 +209,7 @@ with tab_life:
         if photo is None or storage is None or not fruit_id:
             st.warning("Please add a photo, storage condition and fruit ID.")
         else:
-            cond, life, clip, processor = load_models()
+            cond, life, clip, processor, tri = load_models()
             ranked, is_fruit = recognize(photo, clip, processor)
             if not is_fruit or "avocado" not in [label for label, _ in ranked[:3]]:
                 st.warning("This does not look like an avocado.")
